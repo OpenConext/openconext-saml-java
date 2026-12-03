@@ -42,6 +42,23 @@ public interface SAMLService {
     AuthnRequest parseAuthnRequest(String xml, boolean encoded, boolean deflated);
 
     /**
+     * Parse an {@link AuthnRequest} received with the HTTP-Redirect binding. If the query string contains a
+     * <code>Signature</code> parameter, the detached signature over <code>SAMLRequest</code>, the optional
+     * <code>RelayState</code> and <code>SigAlg</code> is verified against the signing credentials of the issuer. Without
+     * a <code>Signature</code> parameter an enveloped XML signature is validated if present, and the request is rejected
+     * if a signature is required (see {@link saml.model.SAMLConfiguration#isRequiresSignedAuthnRequest()}).
+     * <p>
+     * Verifying a signature only when present protects nothing on its own: a client can remove the signature.
+     * Require signed requests to rely on the contents of the request, e.g. the Scoping / RequesterID.
+     *
+     * @param rawQueryString the query string exactly as received, not URL-decoded, e.g.
+     *                       <code>HttpServletRequest#getQueryString()</code>
+     * @return parsed {@link AuthnRequest}
+     * @throws IllegalArgumentException if the query string is malformed, e.g. no or duplicate SAML parameters
+     */
+    AuthnRequest parseAuthnRequestRedirectBinding(String rawQueryString);
+
+    /**
      * Send an XML {@link Response} using the {@link HttpServletResponse}
      *
      * @param spEntityID                  the entityID of the SP

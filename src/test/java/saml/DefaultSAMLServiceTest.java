@@ -21,6 +21,8 @@ import org.opensaml.security.credential.Credential;
 import org.opensaml.security.credential.UsageType;
 import org.opensaml.security.credential.impl.KeyStoreCredentialResolver;
 import org.opensaml.security.criteria.UsageCriterion;
+import org.opensaml.xmlsec.crypto.XMLSigningUtil;
+import org.opensaml.xmlsec.signature.support.SignatureConstants;
 import org.opensaml.xmlsec.signature.support.SignatureException;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.w3c.dom.Element;
@@ -29,11 +31,15 @@ import saml.model.*;
 
 import java.io.File;
 import java.io.InputStream;
+import java.net.URLEncoder;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.text.SimpleDateFormat;
 import java.time.Instant;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -46,6 +52,11 @@ class DefaultSAMLServiceTest {
     private static final SimpleDateFormat issueFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss");
     private static final String spEntityId = "https://engine.test.surfconext.nl/authentication/sp/metadata";
     private static final Credential signingCredential;
+    //A key that is not in the metadata of the SP
+    private static final Credential otherCredential;
+    private static final String relayState = "https://sp.example.org/landing?a=1&b=two words";
+    private static final Pattern KEY_DESCRIPTOR = Pattern.compile("(?s)<(\\w+:)?KeyDescriptor\\b.*?</(\\w+:)?KeyDescriptor>");
+    private static final Pattern PERCENT_ENCODED = Pattern.compile("%[0-9A-F]{2}");
 
     @RegisterExtension
     WireMockExtension mockServer = new WireMockExtension(8999);
@@ -55,15 +66,20 @@ class DefaultSAMLServiceTest {
         java.security.Security.addProvider(
                 new org.bouncycastle.jce.provider.BouncyCastleProvider()
         );
+        signingCredential = credential(spEntityId, "saml_sp.crt", "saml_sp.pem");
+        otherCredential = credential("https://other", "saml_idp.crt", "saml_idp.pem");
+    }
+
+    private static Credential credential(String entityId, String certificate, String privateKey) {
         KeyStore keyStore = KeyStoreLocator.createKeyStore(
-                spEntityId,
-                readFile("saml_sp.crt"),
-                readFile("saml_sp.pem"),
+                entityId,
+                readFile(certificate),
+                readFile(privateKey),
                 "secret"
         );
-        KeyStoreCredentialResolver resolver = new KeyStoreCredentialResolver(keyStore, Map.of(spEntityId, "secret"), UsageType.SIGNING);
+        KeyStoreCredentialResolver resolver = new KeyStoreCredentialResolver(keyStore, Map.of(entityId, "secret"), UsageType.SIGNING);
         try {
-            signingCredential = resolver.resolveSingle(new CriteriaSet(new EntityIdCriterion(spEntityId), new UsageCriterion(UsageType.SIGNING)));
+            return resolver.resolveSingle(new CriteriaSet(new EntityIdCriterion(entityId), new UsageCriterion(UsageType.SIGNING)));
         } catch (ResolverException e) {
             throw new RuntimeException(e);
         }
@@ -76,6 +92,10 @@ class DefaultSAMLServiceTest {
     }
 
     private String getSPMetaData() {
+        return getSPMetaData(signingCredential);
+    }
+
+    private String getSPMetaData(Credential credential) {
         SAMLConfiguration samlConfiguration = new SAMLConfiguration(
                 new SAMLIdentityProvider(
                         readFile("saml_idp.crt"),
@@ -85,14 +105,17 @@ class DefaultSAMLServiceTest {
                 false
         );
         SAMLServiceProvider serviceProvider = new SAMLServiceProvider(spEntityId, spEntityId);
-        serviceProvider.setCredential(signingCredential);
+        serviceProvider.setCredential(credential);
         serviceProvider.setAcsLocation("https://engine.test.surfconext.nl/authentication/sp/consume-assertion");
         DefaultSAMLService tempSamlIdPService = new DefaultSAMLService(samlConfiguration);
         return tempSamlIdPService.serviceProviderMetaData(serviceProvider);
     }
 
     private SAMLConfiguration getSamlConfiguration(boolean requiresSignedAuthnRequest) {
-        String metaData = getSPMetaData();
+        return getSamlConfiguration(requiresSignedAuthnRequest, getSPMetaData());
+    }
+
+    private SAMLConfiguration getSamlConfiguration(boolean requiresSignedAuthnRequest, String metaData) {
         stubFor(get(urlPathMatching("/sp-metadata.xml")).willReturn(aResponse()
                 .withHeader("Content-Type", "text/xml")
                 .withBody(metaData)));
@@ -114,9 +137,49 @@ class DefaultSAMLServiceTest {
 
     @SneakyThrows
     private String samlAuthnRequest() {
+        return samlAuthnRequest("https://test.surfconext.nl");
+    }
+
+    @SneakyThrows
+    private String samlAuthnRequest(String requesterId) {
         String samlRequestTemplate = readFile("authn_request.xml");
-        String samlRequest = String.format(samlRequestTemplate, UUID.randomUUID(), issueFormat.format(new Date()), spEntityId);
+        String samlRequest = String.format(samlRequestTemplate, UUID.randomUUID(), issueFormat.format(new Date()), spEntityId)
+                .replace("https://test.surfconext.nl", requesterId);
         return deflatedBase64encoded(samlRequest);
+    }
+
+    private static String urlEncode(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The HTTP-Redirect binding query string, signed as a SAML SP does: over the URL-encoded parameters
+     */
+    private static String redirectQueryString(String samlRequest, String relayState, String sigAlg, Credential credential) {
+        return signed(unsignedQueryString(samlRequest, relayState, sigAlg), sigAlg, credential);
+    }
+
+    private static String unsignedQueryString(String samlRequest, String relayState, String sigAlg) {
+        StringBuilder query = new StringBuilder("SAMLRequest=").append(urlEncode(samlRequest));
+        if (relayState != null) {
+            query.append("&RelayState=").append(urlEncode(relayState));
+        }
+        if (sigAlg != null) {
+            query.append("&SigAlg=").append(urlEncode(sigAlg));
+        }
+        return query.toString();
+    }
+
+    @SneakyThrows
+    private static String signed(String signedContent, String sigAlg, Credential credential) {
+        byte[] signature = XMLSigningUtil.signWithURI(credential, sigAlg, signedContent.getBytes(StandardCharsets.UTF_8));
+        return signedContent + "&Signature=" + urlEncode(Base64.getEncoder().encodeToString(signature));
+    }
+
+    private static String withoutParameter(String queryString, String name) {
+        return Stream.of(queryString.split("&"))
+                .filter(pair -> !pair.startsWith(name + "="))
+                .collect(Collectors.joining("&"));
     }
 
     @SneakyThrows
@@ -357,5 +420,257 @@ class DefaultSAMLServiceTest {
         authnRequestXML = readFile("node-splitting/cdata.xml");
         authnRequest = defaultSAMLService.parseAuthnRequest(authnRequestXML, false, false);
         assertEquals("https://engine.test.surfconext.nl/authentication/sp/metadata", authnRequest.getIssuer().getValue());
+    }
+
+    private DefaultSAMLService requiresSignedAuthnRequestService() {
+        return new DefaultSAMLService(getSamlConfiguration(true));
+    }
+
+    private static String requesterId(AuthnRequest authnRequest) {
+        return authnRequest.getScoping().getRequesterIDs().get(0).getURI();
+    }
+
+    @Test
+    void redirectBindingSigned() {
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+
+        AuthnRequest authnRequest = requiresSignedAuthnRequestService().parseAuthnRequestRedirectBinding(queryString);
+        assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+        assertEquals(spEntityId, authnRequest.getIssuer().getValue());
+    }
+
+    @Test
+    void redirectBindingSignedWithoutRelayState() {
+        String queryString = redirectQueryString(samlAuthnRequest(), null,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA512, signingCredential);
+
+        AuthnRequest authnRequest = requiresSignedAuthnRequestService().parseAuthnRequestRedirectBinding(queryString);
+        assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+    }
+
+    @Test
+    void redirectBindingSignedOverRawValues() {
+        //The signature is over the values as sent, so lower case percent-encoding must verify as well
+        String sigAlg = SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256;
+        String unsigned = unsignedQueryString(samlAuthnRequest(), relayState, sigAlg);
+        String lowerCase = PERCENT_ENCODED.matcher(unsigned).replaceAll(match -> match.group().toLowerCase());
+        assertNotEquals(unsigned, lowerCase);
+
+        AuthnRequest authnRequest = requiresSignedAuthnRequestService()
+                .parseAuthnRequestRedirectBinding(signed(lowerCase, sigAlg, signingCredential));
+        assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+    }
+
+    @Test
+    void redirectBindingSignedChangedRequesterId() {
+        String samlRequest = samlAuthnRequest();
+        String queryString = redirectQueryString(samlRequest, relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+        //Replace the signed request with one for another service
+        String tampered = queryString.replace(urlEncode(samlRequest), urlEncode(samlAuthnRequest("https://other.service")));
+        assertNotEquals(queryString, tampered);
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(tampered));
+        //Also if signatures are not required: a signature that is present is always verified
+        assertThrows(SignatureException.class, () -> defaultSAMLService.parseAuthnRequestRedirectBinding(tampered));
+    }
+
+    @Test
+    void redirectBindingSignedChangedRelayState() {
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+        String tampered = queryString.replace(urlEncode(relayState), urlEncode("https://evil.org"));
+        assertNotEquals(queryString, tampered);
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(tampered));
+    }
+
+    @Test
+    void redirectBindingSignedByOtherKey() {
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, otherCredential);
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(queryString));
+    }
+
+    @Test
+    void redirectBindingSignatureWithoutSigAlg() {
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+        String withoutSigAlg = withoutParameter(queryString, "SigAlg");
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(withoutSigAlg));
+    }
+
+    @Test
+    void redirectBindingEmptySignature() {
+        String queryString = unsignedQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256) + "&Signature=";
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(queryString));
+    }
+
+    @Test
+    void redirectBindingSha1NotAllowed() {
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA1, signingCredential);
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        SignatureException exception = assertThrows(SignatureException.class,
+                () -> samlService.parseAuthnRequestRedirectBinding(queryString));
+        assertTrue(exception.getMessage().startsWith("Unsupported SigAlg"));
+    }
+
+    @Test
+    void redirectBindingSigAlgChanged() {
+        //The signature is created with RSA-SHA256, but claims RSA-SHA512
+        String unsigned = unsignedQueryString(samlAuthnRequest(), relayState, SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256);
+        String queryString = signed(unsigned, SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential)
+                .replace(urlEncode(SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256), urlEncode(SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA512));
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(queryString));
+    }
+
+    @Test
+    void redirectBindingDuplicateParameters() {
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+        String otherRequest = urlEncode(samlAuthnRequest("https://other.service"));
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(IllegalArgumentException.class, () -> samlService.parseAuthnRequestRedirectBinding(
+                queryString + "&SAMLRequest=" + otherRequest));
+        //The servlet API decodes the names of the parameters as well
+        assertThrows(IllegalArgumentException.class, () -> samlService.parseAuthnRequestRedirectBinding(
+                "SAML%52equest=" + otherRequest + "&" + queryString));
+        assertThrows(IllegalArgumentException.class, () -> samlService.parseAuthnRequestRedirectBinding(
+                queryString + "&RelayState=other"));
+        assertThrows(IllegalArgumentException.class, () -> samlService.parseAuthnRequestRedirectBinding(
+                queryString + "&Signature=other"));
+    }
+
+    @Test
+    void redirectBindingOtherParametersIgnored() {
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+
+        AuthnRequest authnRequest = requiresSignedAuthnRequestService()
+                .parseAuthnRequestRedirectBinding("lang=nl&" + queryString + "&&extra");
+        assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+    }
+
+    @Test
+    void redirectBindingUnsigned() {
+        String queryString = unsignedQueryString(samlAuthnRequest(), relayState, null);
+
+        AuthnRequest authnRequest = defaultSAMLService.parseAuthnRequestRedirectBinding(queryString);
+        assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(queryString));
+    }
+
+    @Test
+    void redirectBindingSignatureRemoved() {
+        //Removing the signature to change the request is only prevented if signed requests are required
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+        String withoutSignature = withoutParameter(withoutParameter(queryString, "Signature"), "SigAlg");
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        assertThrows(SignatureException.class, () -> samlService.parseAuthnRequestRedirectBinding(withoutSignature));
+    }
+
+    @Test
+    void redirectBindingEnvelopedSignature() {
+        String queryString = unsignedQueryString(this.signedSamlAuthnRequest(), relayState, null);
+
+        AuthnRequest authnRequest = requiresSignedAuthnRequestService().parseAuthnRequestRedirectBinding(queryString);
+        assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+    }
+
+    @Test
+    void redirectBindingMalformed() {
+        assertThrows(IllegalArgumentException.class, () -> defaultSAMLService.parseAuthnRequestRedirectBinding(null));
+        assertThrows(IllegalArgumentException.class, () -> defaultSAMLService.parseAuthnRequestRedirectBinding(""));
+        assertThrows(IllegalArgumentException.class, () -> defaultSAMLService.parseAuthnRequestRedirectBinding("RelayState=x"));
+        assertThrows(IllegalArgumentException.class, () -> defaultSAMLService.parseAuthnRequestRedirectBinding("SAMLRequest="));
+    }
+
+    @Test
+    void redirectBindingUnknownServiceProvider() {
+        String samlRequestTemplate = readFile("authn_request.xml");
+        String samlRequest = String.format(samlRequestTemplate, UUID.randomUUID(), issueFormat.format(new Date()), "https://nope.nl");
+        String queryString = redirectQueryString(deflatedBase64encodedUnchecked(samlRequest), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+
+        assertThrows(IllegalArgumentException.class, () -> defaultSAMLService.parseAuthnRequestRedirectBinding(queryString));
+    }
+
+    @SneakyThrows
+    private static String deflatedBase64encodedUnchecked(String xml) {
+        return deflatedBase64encoded(xml);
+    }
+
+    /**
+     * Metadata with two signing certificates, as during a key rollover: the first one is the other key
+     */
+    private String rolloverMetaData() {
+        String metaData = getSPMetaData();
+        Matcher current = KEY_DESCRIPTOR.matcher(metaData);
+        Matcher other = KEY_DESCRIPTOR.matcher(getSPMetaData(otherCredential));
+        assertTrue(current.find());
+        assertTrue(other.find());
+        return metaData.substring(0, current.start()) + other.group() + metaData.substring(current.start());
+    }
+
+    @Test
+    void resolveSigningCredentialKeyRollover() {
+        DefaultSAMLService samlService = new DefaultSAMLService(getSamlConfiguration(true, rolloverMetaData()));
+        SAMLServiceProvider serviceProvider = samlService.resolveSigningCredential(
+                new SAMLServiceProvider(spEntityId, "http://localhost:8999/sp-metadata.xml"));
+        assertEquals(2, serviceProvider.getCredentials().size());
+        assertEquals(serviceProvider.getCredentials().get(0), serviceProvider.getCredential());
+    }
+
+    @Test
+    void redirectBindingKeyRollover() {
+        DefaultSAMLService samlService = new DefaultSAMLService(getSamlConfiguration(true, rolloverMetaData()));
+        //Signed with the second signing certificate in the metadata
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+        assertEquals("https://test.surfconext.nl", requesterId(samlService.parseAuthnRequestRedirectBinding(queryString)));
+        //And the enveloped signature as well
+        assertEquals("https://test.surfconext.nl", requesterId(samlService.parseAuthnRequest(signedSamlAuthnRequest(), true, true)));
+    }
+
+    @Test
+    void redirectBindingKeyDescriptorWithoutUse() {
+        String metaData = getSPMetaData();
+        String withoutUse = metaData.replaceAll("(<(\\w+:)?KeyDescriptor) use=\"signing\"", "$1");
+        assertNotEquals(metaData, withoutUse);
+
+        DefaultSAMLService samlService = new DefaultSAMLService(getSamlConfiguration(true, withoutUse));
+        String queryString = redirectQueryString(samlAuthnRequest(), relayState,
+                SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256, signingCredential);
+        assertEquals("https://test.surfconext.nl", requesterId(samlService.parseAuthnRequestRedirectBinding(queryString)));
+    }
+
+    @Test
+    void resolveSigningCredentialEncryptionKeyOnly() {
+        String metaData = getSPMetaData().replaceAll("(<(\\w+:)?KeyDescriptor) use=\"signing\"", "$1 use=\"encryption\"");
+        stubFor(get(urlPathMatching("/sp-metadata.xml")).willReturn(aResponse()
+                .withHeader("Content-Type", "text/xml")
+                .withBody(metaData)));
+        SAMLServiceProvider serviceProvider = defaultSAMLService.resolveSigningCredential(
+                new SAMLServiceProvider(spEntityId, "http://localhost:8999/sp-metadata.xml"));
+        assertNull(serviceProvider);
     }
 }

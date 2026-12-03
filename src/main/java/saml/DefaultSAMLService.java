@@ -37,6 +37,7 @@ import org.opensaml.security.criteria.UsageCriterion;
 import org.opensaml.security.x509.BasicX509Credential;
 import org.opensaml.xmlsec.SignatureSigningParameters;
 import org.opensaml.xmlsec.config.impl.DefaultSecurityConfigurationBootstrap;
+import org.opensaml.xmlsec.crypto.XMLSigningUtil;
 import org.opensaml.xmlsec.keyinfo.KeyInfoGenerator;
 import org.opensaml.xmlsec.keyinfo.NamedKeyInfoGeneratorManager;
 import org.opensaml.xmlsec.keyinfo.impl.X509KeyInfoGeneratorFactory;
@@ -58,14 +59,17 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.nio.charset.Charset;
 import java.security.KeyStore;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -89,6 +93,21 @@ public class DefaultSAMLService implements SAMLService {
     public static final String authnContextClassRefUnspecified = AuthnContext.UNSPECIFIED_AUTHN_CTX;
 
     private static final Logger LOG = LoggerFactory.getLogger(DefaultSAMLService.class);
+
+    private static final String SAML_REQUEST = "SAMLRequest";
+    private static final String RELAY_STATE = "RelayState";
+    private static final String SIG_ALG = "SigAlg";
+    private static final String SIGNATURE = "Signature";
+    private static final Set<String> REDIRECT_PARAMETERS = Set.of(SAML_REQUEST, RELAY_STATE, SIG_ALG, SIGNATURE);
+    //SHA-1 based algorithms are not accepted
+    private static final Set<String> ALLOWED_REDIRECT_SIGNATURE_ALGORITHMS = Set.of(
+            SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256,
+            SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA384,
+            SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA512,
+            SignatureConstants.ALGO_ID_SIGNATURE_ECDSA_SHA256,
+            SignatureConstants.ALGO_ID_SIGNATURE_ECDSA_SHA384,
+            SignatureConstants.ALGO_ID_SIGNATURE_ECDSA_SHA512
+    );
 
     private final OpenSamlVelocityEngine velocityEngine = new OpenSamlVelocityEngine();
     private final SAMLSignatureProfileValidator samlSignatureProfileValidator = new SAMLSignatureProfileValidator();
@@ -166,19 +185,35 @@ public class DefaultSAMLService implements SAMLService {
         return parserBuilderFeatures;
     }
 
-    @SneakyThrows
     private void validateSignature(SignableSAMLObject target, Credential credential, boolean signatureRequired) {
+        this.validateSignature(target, credential == null ? List.of() : List.of(credential), signatureRequired);
+    }
+
+    /**
+     * Validates the enveloped signature with the credentials, it is valid if one of the credentials validates
+     */
+    @SneakyThrows
+    private void validateSignature(SignableSAMLObject target, List<Credential> credentials, boolean signatureRequired) {
         Signature signature = target.getSignature();
         if (signature == null) {
             if (signatureRequired) {
                 throw new SignatureException("Signature element not found.");
             }
-        } else {
-            //The docs state that implementations of SignaturePrevalidator do NOT perform the actual cryptographic validation of the signature against key material.
-            this.samlSignatureProfileValidator.validate(signature);
-            //For the actual cryptographic validation.
-            SignatureValidator.validate(signature, credential);
+            return;
         }
+        //The docs state that implementations of SignaturePrevalidator do NOT perform the actual cryptographic validation of the signature against key material.
+        this.samlSignatureProfileValidator.validate(signature);
+        //For the actual cryptographic validation.
+        SignatureException lastException = new SignatureException("No signing credential to validate the signature");
+        for (Credential credential : credentials) {
+            try {
+                SignatureValidator.validate(signature, credential);
+                return;
+            } catch (SignatureException e) {
+                lastException = e;
+            }
+        }
+        throw lastException;
     }
 
     private SAMLServiceProvider getSAMLServiceProvider(String entityId) {
@@ -204,13 +239,105 @@ public class DefaultSAMLService implements SAMLService {
     @SneakyThrows
     public AuthnRequest parseAuthnRequest(String xml, boolean encoded, boolean deflated) {
         AuthnRequest authnRequest = (AuthnRequest) parseXMLObject(xml, encoded, deflated);
-        SAMLServiceProvider serviceProvider = this.getSAMLServiceProvider(authnRequest.getIssuer().getValue());
+        SAMLServiceProvider serviceProvider = this.serviceProviderOf(authnRequest);
+        this.validateSignature(authnRequest, serviceProvider.getCredentials(), this.configuration.isRequiresSignedAuthnRequest());
+        return authnRequest;
+    }
+
+    @Override
+    @SneakyThrows
+    public AuthnRequest parseAuthnRequestRedirectBinding(String rawQueryString) {
+        Map<String, String> rawParameters = rawRedirectParameters(rawQueryString);
+        String rawSamlRequest = rawParameters.get(SAML_REQUEST);
+        if (StringUtils.isEmpty(rawSamlRequest)) {
+            throw new IllegalArgumentException("Missing SAMLRequest parameter");
+        }
+        AuthnRequest authnRequest = (AuthnRequest) parseXMLObject(urlDecode(rawSamlRequest), true, true);
+        SAMLServiceProvider serviceProvider = this.serviceProviderOf(authnRequest);
+
+        String rawSignature = rawParameters.get(SIGNATURE);
+        if (rawSignature == null) {
+            //No detached signature: an enveloped XML signature - not according to the binding, but harmless - or none
+            this.validateSignature(authnRequest, serviceProvider.getCredentials(), this.configuration.isRequiresSignedAuthnRequest());
+            return authnRequest;
+        }
+        String rawSigAlg = rawParameters.get(SIG_ALG);
+        if (StringUtils.isEmpty(rawSigAlg)) {
+            throw new SignatureException("Missing SigAlg parameter for the Signature parameter");
+        }
+        String sigAlg = urlDecode(rawSigAlg);
+        if (!ALLOWED_REDIRECT_SIGNATURE_ALGORITHMS.contains(sigAlg)) {
+            throw new SignatureException("Unsupported SigAlg: " + sigAlg);
+        }
+        //SAML bindings 3.4.4.1: the signed octets are the parameters in this order, with their values as received
+        StringBuilder signedContent = new StringBuilder(SAML_REQUEST).append("=").append(rawSamlRequest);
+        if (rawParameters.containsKey(RELAY_STATE)) {
+            signedContent.append("&").append(RELAY_STATE).append("=").append(rawParameters.get(RELAY_STATE));
+        }
+        signedContent.append("&").append(SIG_ALG).append("=").append(rawSigAlg);
+
+        byte[] signature = Base64.getMimeDecoder().decode(urlDecode(rawSignature));
+        byte[] input = signedContent.toString().getBytes(UTF_8);
+        boolean valid = signature.length > 0 && serviceProvider.getCredentials().stream()
+                .anyMatch(credential -> verifyRedirectSignature(credential, sigAlg, signature, input));
+        if (!valid) {
+            throw new SignatureException("Invalid signature of the HTTP-Redirect AuthnRequest from " +
+                    serviceProvider.getEntityId());
+        }
+        return authnRequest;
+    }
+
+    private static boolean verifyRedirectSignature(Credential credential, String sigAlg, byte[] signature, byte[] input) {
+        try {
+            return XMLSigningUtil.verifyWithURI(credential, sigAlg, signature, input);
+        } catch (org.opensaml.security.SecurityException | RuntimeException e) {
+            LOG.debug("Signature verification of the HTTP-Redirect AuthnRequest failed", e);
+            return false;
+        }
+    }
+
+    /**
+     * The SAML parameters of the query string with their values as received - not URL-decoded - as the signature
+     * is calculated over the values as sent. The names are decoded, and duplicates are rejected: the servlet API
+     * returns the first value of a parameter, so a duplicate could make the verified value differ from the used value.
+     */
+    private static Map<String, String> rawRedirectParameters(String rawQueryString) {
+        if (StringUtils.isEmpty(rawQueryString)) {
+            throw new IllegalArgumentException("Missing query string");
+        }
+        Map<String, String> rawParameters = new HashMap<>();
+        for (String pair : rawQueryString.split("&")) {
+            if (pair.isEmpty()) {
+                continue;
+            }
+            int index = pair.indexOf('=');
+            String name = urlDecode(index < 0 ? pair : pair.substring(0, index));
+            String rawValue = index < 0 ? "" : pair.substring(index + 1);
+            if (REDIRECT_PARAMETERS.contains(name) && rawParameters.putIfAbsent(name, rawValue) != null) {
+                throw new IllegalArgumentException("Duplicate parameter: " + name);
+            }
+        }
+        return rawParameters;
+    }
+
+    private static String urlDecode(String value) {
+        return URLDecoder.decode(value, UTF_8);
+    }
+
+    private SAMLServiceProvider serviceProviderOf(AuthnRequest authnRequest) {
+        Issuer issuer = authnRequest.getIssuer();
+        if (issuer == null || StringUtils.isEmpty(issuer.getValue())) {
+            throw new IllegalArgumentException("Missing Issuer in AuthnRequest");
+        }
+        SAMLServiceProvider serviceProvider = this.getSAMLServiceProvider(issuer.getValue());
+        if (serviceProvider == null) {
+            throw new IllegalArgumentException("Metadata of SP entity not available: " + issuer.getValue());
+        }
         if (!serviceProvider.getAcsLocation().equalsIgnoreCase(authnRequest.getAssertionConsumerServiceURL())) {
             throw new IllegalArgumentException(String.format("ACS locations (%s, %s) does not match", serviceProvider.getAcsLocation(),
                     authnRequest.getAssertionConsumerServiceURL()));
         }
-        this.validateSignature(authnRequest, serviceProvider.getCredential(), this.configuration.isRequiresSignedAuthnRequest());
-        return authnRequest;
+        return serviceProvider;
     }
 
     @SneakyThrows
@@ -533,6 +660,13 @@ public class DefaultSAMLService implements SAMLService {
     }
 
     @SneakyThrows
+    private static Credential credential(String base64Certificate) {
+        byte[] certBytes = X509Utilities.getDER(base64Certificate);
+        java.security.cert.X509Certificate certificate = X509Utilities.getCertificate(certBytes);
+        return new BasicX509Credential(certificate);
+    }
+
+    @SneakyThrows
     @Override
     public SAMLServiceProvider resolveSigningCredential(SAMLServiceProvider serviceProvider) {
         try {
@@ -541,16 +675,22 @@ public class DefaultSAMLService implements SAMLService {
             String acsLocation = entityDescriptor.getSPSSODescriptor(SAML20P_NS).getAssertionConsumerServices().get(0).getLocation();
             serviceProvider.setAcsLocation(acsLocation);
 
-            KeyDescriptor keyDescriptor = entityDescriptor.getSPSSODescriptor(SAML20P_NS)
-                    .getKeyDescriptors().stream().filter(kd -> kd.getUse().getValue().equals(UsageType.SIGNING.getValue()))
-                    .findFirst().orElseThrow(IllegalArgumentException::new);
-            X509Certificate x509Certificate = keyDescriptor.getKeyInfo().getX509Datas().get(0).getX509Certificates().get(0);
-
-            byte[] certBytes = X509Utilities.getDER(x509Certificate.getValue());
-            java.security.cert.X509Certificate certificate = X509Utilities.getCertificate(certBytes);
-
-            Credential signingCredential = new BasicX509Credential(certificate);
-            serviceProvider.setCredential(signingCredential);
+            //All signing certificates, e.g. the current and the new one during a key rollover. A KeyDescriptor
+            //without a use is for both signing and encryption
+            List<Credential> signingCredentials = entityDescriptor.getSPSSODescriptor(SAML20P_NS)
+                    .getKeyDescriptors().stream()
+                    .filter(kd -> kd.getUse() == null || kd.getUse() == UsageType.SIGNING || kd.getUse() == UsageType.UNSPECIFIED)
+                    .filter(kd -> kd.getKeyInfo() != null)
+                    .flatMap(kd -> kd.getKeyInfo().getX509Datas().stream())
+                    .flatMap(x509Data -> x509Data.getX509Certificates().stream())
+                    .map(X509Certificate::getValue)
+                    .filter(StringUtils::isNotBlank)
+                    .map(DefaultSAMLService::credential)
+                    .toList();
+            if (signingCredentials.isEmpty()) {
+                throw new IllegalArgumentException("No signing certificate in the metadata of " + serviceProvider.getEntityId());
+            }
+            serviceProvider.setCredentials(signingCredentials);
 
             return serviceProvider;
         } catch (RuntimeException | IOException e) {
