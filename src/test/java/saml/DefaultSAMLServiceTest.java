@@ -21,9 +21,14 @@ import org.opensaml.security.credential.Credential;
 import org.opensaml.security.credential.UsageType;
 import org.opensaml.security.credential.impl.KeyStoreCredentialResolver;
 import org.opensaml.security.criteria.UsageCriterion;
+import org.opensaml.xmlsec.SignatureSigningParameters;
+import org.opensaml.xmlsec.config.impl.DefaultSecurityConfigurationBootstrap;
 import org.opensaml.xmlsec.crypto.XMLSigningUtil;
+import org.opensaml.xmlsec.signature.Signature;
 import org.opensaml.xmlsec.signature.support.SignatureConstants;
 import org.opensaml.xmlsec.signature.support.SignatureException;
+import org.opensaml.xmlsec.signature.support.SignatureSupport;
+import org.opensaml.xmlsec.signature.support.Signer;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.w3c.dom.Element;
 import saml.crypto.KeyStoreLocator;
@@ -195,6 +200,29 @@ class DefaultSAMLServiceTest {
         return deflatedBase64encoded(xml);
     }
 
+
+    /**
+     * An AuthnRequest with an enveloped signature, created with the given signature and reference digest algorithm
+     */
+    @SneakyThrows
+    private String signedSamlAuthnRequest(String signatureAlgorithm, String digestAlgorithm) {
+        AuthnRequest authnRequest = defaultSAMLService.parseAuthnRequest(samlAuthnRequest(), true, true);
+        Signature signature = (Signature) XMLObjectSupport.buildXMLObject(Signature.DEFAULT_ELEMENT_NAME);
+        authnRequest.setSignature(signature);
+
+        SignatureSigningParameters signingParameters = new SignatureSigningParameters();
+        signingParameters.setSigningCredential(signingCredential);
+        signingParameters.setKeyInfoGenerator(DefaultSecurityConfigurationBootstrap.buildBasicKeyInfoGeneratorManager()
+                .getDefaultManager().getFactory(signingCredential).newInstance());
+        signingParameters.setSignatureAlgorithm(signatureAlgorithm);
+        signingParameters.setSignatureCanonicalizationAlgorithm(SignatureConstants.ALGO_ID_C14N_EXCL_OMIT_COMMENTS);
+        signingParameters.setSignatureReferenceDigestMethod(digestAlgorithm);
+        SignatureSupport.prepareSignatureParams(signature, signingParameters);
+
+        Element element = XMLObjectSupport.marshall(authnRequest);
+        Signer.signObject(signature);
+        return deflatedBase64encoded(SerializeSupport.nodeToString(element));
+    }
 
     @SneakyThrows
     private static String readFile(String path) {
@@ -594,6 +622,48 @@ class DefaultSAMLServiceTest {
 
         AuthnRequest authnRequest = requiresSignedAuthnRequestService().parseAuthnRequestRedirectBinding(queryString);
         assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+    }
+
+    @Test
+    void parseSignedAuthnRequestSha256() {
+        String samlRequest = signedSamlAuthnRequest(SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256,
+                SignatureConstants.ALGO_ID_DIGEST_SHA256);
+
+        AuthnRequest authnRequest = requiresSignedAuthnRequestService().parseAuthnRequest(samlRequest, true, true);
+        assertEquals("https://test.surfconext.nl", requesterId(authnRequest));
+    }
+
+    @Test
+    void parseSignedAuthnRequestSha1SignatureNotAllowed() {
+        String samlRequest = signedSamlAuthnRequest(SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA1,
+                SignatureConstants.ALGO_ID_DIGEST_SHA1);
+
+        //Also rejected if signed requests are not required: a present signature must be valid
+        SignatureException exception = assertThrows(SignatureException.class,
+                () -> defaultSAMLService.parseAuthnRequest(samlRequest, true, true));
+        assertTrue(exception.getMessage().startsWith("Unsupported signature algorithm"));
+    }
+
+    @Test
+    void parseSignedAuthnRequestSha1DigestNotAllowed() {
+        String samlRequest = signedSamlAuthnRequest(SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256,
+                SignatureConstants.ALGO_ID_DIGEST_SHA1);
+
+        SignatureException exception = assertThrows(SignatureException.class,
+                () -> requiresSignedAuthnRequestService().parseAuthnRequest(samlRequest, true, true));
+        assertTrue(exception.getMessage().startsWith("Unsupported digest algorithm"));
+    }
+
+    @Test
+    void redirectBindingEnvelopedSha1SignatureNotAllowed() {
+        //Leaving out the Signature parameter must not bypass the SigAlg policy with an enveloped SHA-1 signature
+        String queryString = unsignedQueryString(signedSamlAuthnRequest(SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA1,
+                SignatureConstants.ALGO_ID_DIGEST_SHA1), relayState, null);
+
+        DefaultSAMLService samlService = requiresSignedAuthnRequestService();
+        SignatureException exception = assertThrows(SignatureException.class,
+                () -> samlService.parseAuthnRequestRedirectBinding(queryString));
+        assertTrue(exception.getMessage().startsWith("Unsupported signature algorithm"));
     }
 
     @Test

@@ -8,6 +8,9 @@ import net.shibboleth.shared.xml.impl.BasicParserPool;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.text.StringEscapeUtils;
+import org.apache.xml.security.exceptions.XMLSecurityException;
+import org.apache.xml.security.signature.SignedInfo;
+import org.apache.xml.security.signature.XMLSignature;
 import org.opensaml.core.config.ConfigurationService;
 import org.opensaml.core.config.InitializationService;
 import org.opensaml.core.criterion.EntityIdCriterion;
@@ -43,6 +46,7 @@ import org.opensaml.xmlsec.keyinfo.NamedKeyInfoGeneratorManager;
 import org.opensaml.xmlsec.keyinfo.impl.X509KeyInfoGeneratorFactory;
 import org.opensaml.xmlsec.signature.Signature;
 import org.opensaml.xmlsec.signature.X509Certificate;
+import org.opensaml.xmlsec.signature.impl.SignatureImpl;
 import org.opensaml.xmlsec.signature.support.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -99,14 +103,20 @@ public class DefaultSAMLService implements SAMLService {
     private static final String SIG_ALG = "SigAlg";
     private static final String SIGNATURE = "Signature";
     private static final Set<String> REDIRECT_PARAMETERS = Set.of(SAML_REQUEST, RELAY_STATE, SIG_ALG, SIGNATURE);
-    //SHA-1 based algorithms are not accepted
-    private static final Set<String> ALLOWED_REDIRECT_SIGNATURE_ALGORITHMS = Set.of(
+    //SHA-1 based algorithms are not accepted, neither for the detached signature of the HTTP-Redirect binding nor
+    //for an enveloped XML signature
+    private static final Set<String> ALLOWED_SIGNATURE_ALGORITHMS = Set.of(
             SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA256,
             SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA384,
             SignatureConstants.ALGO_ID_SIGNATURE_RSA_SHA512,
             SignatureConstants.ALGO_ID_SIGNATURE_ECDSA_SHA256,
             SignatureConstants.ALGO_ID_SIGNATURE_ECDSA_SHA384,
             SignatureConstants.ALGO_ID_SIGNATURE_ECDSA_SHA512
+    );
+    private static final Set<String> ALLOWED_DIGEST_ALGORITHMS = Set.of(
+            SignatureConstants.ALGO_ID_DIGEST_SHA256,
+            SignatureConstants.ALGO_ID_DIGEST_SHA384,
+            SignatureConstants.ALGO_ID_DIGEST_SHA512
     );
 
     private final OpenSamlVelocityEngine velocityEngine = new OpenSamlVelocityEngine();
@@ -203,6 +213,8 @@ public class DefaultSAMLService implements SAMLService {
         }
         //The docs state that implementations of SignaturePrevalidator do NOT perform the actual cryptographic validation of the signature against key material.
         this.samlSignatureProfileValidator.validate(signature);
+        //SignatureValidator does not apply an algorithm policy, so weak algorithms must be rejected here
+        validateSignatureAlgorithms(signature);
         //For the actual cryptographic validation.
         SignatureException lastException = new SignatureException("No signing credential to validate the signature");
         for (Credential credential : credentials) {
@@ -214,6 +226,31 @@ public class DefaultSAMLService implements SAMLService {
             }
         }
         throw lastException;
+    }
+
+    /**
+     * Rejects an enveloped signature with a signature or reference digest algorithm that is not allowed, e.g. SHA-1
+     */
+    private static void validateSignatureAlgorithms(Signature signature) throws SignatureException {
+        String signatureAlgorithm = signature.getSignatureAlgorithm();
+        if (!ALLOWED_SIGNATURE_ALGORITHMS.contains(signatureAlgorithm)) {
+            throw new SignatureException("Unsupported signature algorithm: " + signatureAlgorithm);
+        }
+        XMLSignature xmlSignature = signature instanceof SignatureImpl signatureImpl ? signatureImpl.getXMLSignature() : null;
+        if (xmlSignature == null) {
+            throw new SignatureException("Signature has no XMLSignature to validate the digest algorithm");
+        }
+        SignedInfo signedInfo = xmlSignature.getSignedInfo();
+        try {
+            for (int i = 0; i < signedInfo.getLength(); i++) {
+                String digestAlgorithm = signedInfo.item(i).getMessageDigestAlgorithm().getAlgorithmURI();
+                if (!ALLOWED_DIGEST_ALGORITHMS.contains(digestAlgorithm)) {
+                    throw new SignatureException("Unsupported digest algorithm: " + digestAlgorithm);
+                }
+            }
+        } catch (XMLSecurityException e) {
+            throw new SignatureException("Invalid Reference in the signature", e);
+        }
     }
 
     private SAMLServiceProvider getSAMLServiceProvider(String entityId) {
@@ -266,7 +303,7 @@ public class DefaultSAMLService implements SAMLService {
             throw new SignatureException("Missing SigAlg parameter for the Signature parameter");
         }
         String sigAlg = urlDecode(rawSigAlg);
-        if (!ALLOWED_REDIRECT_SIGNATURE_ALGORITHMS.contains(sigAlg)) {
+        if (!ALLOWED_SIGNATURE_ALGORITHMS.contains(sigAlg)) {
             throw new SignatureException("Unsupported SigAlg: " + sigAlg);
         }
         //SAML bindings 3.4.4.1: the signed octets are the parameters in this order, with their values as received
