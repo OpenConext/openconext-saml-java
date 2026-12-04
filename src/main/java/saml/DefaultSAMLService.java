@@ -232,15 +232,7 @@ public class DefaultSAMLService implements SAMLService {
      * Rejects an enveloped signature with a signature or reference digest algorithm that is not allowed, e.g. SHA-1
      */
     private static void validateSignatureAlgorithms(Signature signature) throws SignatureException {
-        String signatureAlgorithm = signature.getSignatureAlgorithm();
-        if (!ALLOWED_SIGNATURE_ALGORITHMS.contains(signatureAlgorithm)) {
-            throw new SignatureException("Unsupported signature algorithm: " + signatureAlgorithm);
-        }
-        XMLSignature xmlSignature = signature instanceof SignatureImpl signatureImpl ? signatureImpl.getXMLSignature() : null;
-        if (xmlSignature == null) {
-            throw new SignatureException("Signature has no XMLSignature to validate the digest algorithm");
-        }
-        SignedInfo signedInfo = xmlSignature.getSignedInfo();
+        SignedInfo signedInfo = getSignedInfo(signature);
         try {
             for (int i = 0; i < signedInfo.getLength(); i++) {
                 String digestAlgorithm = signedInfo.item(i).getMessageDigestAlgorithm().getAlgorithmURI();
@@ -251,6 +243,18 @@ public class DefaultSAMLService implements SAMLService {
         } catch (XMLSecurityException e) {
             throw new SignatureException("Invalid Reference in the signature", e);
         }
+    }
+
+    private static SignedInfo getSignedInfo(Signature signature) throws SignatureException {
+        String signatureAlgorithm = signature.getSignatureAlgorithm();
+        if (!ALLOWED_SIGNATURE_ALGORITHMS.contains(signatureAlgorithm)) {
+            throw new SignatureException("Unsupported signature algorithm: " + signatureAlgorithm);
+        }
+        XMLSignature xmlSignature = signature instanceof SignatureImpl signatureImpl ? signatureImpl.getXMLSignature() : null;
+        if (xmlSignature == null) {
+            throw new SignatureException("Signature has no XMLSignature to validate the digest algorithm");
+        }
+        return xmlSignature.getSignedInfo();
     }
 
     private SAMLServiceProvider getSAMLServiceProvider(String entityId) {
