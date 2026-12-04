@@ -5,7 +5,7 @@
 
     <groupId>org.openconext</groupId>
     <artifactId>saml-idp</artifactId>
-    <version>3.2.0</version>
+    <version>3.2.1</version>
     <name>saml-idp</name>
 
     <properties>
